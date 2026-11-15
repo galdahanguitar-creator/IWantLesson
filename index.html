@@ -715,9 +715,9 @@ function TeacherView({ ctx }) {
         <button style={S.btn('ghost')} onClick={logout}>יציאה</button>
       </div>
       <div style={S.tabs}>
-        {['week','nextweek','students','requests','settings'].map(t => (
+        {['week','nextweek','past','students','requests','settings'].map(t => (
           <button key={t} style={S.tab(tab===t)} onClick={() => setTab(t)}>
-            {t==='week'?'השבוע':t==='nextweek'?'שבוע הבא':t==='students'?'תלמידים'
+            {t==='week'?'השבוע':t==='nextweek'?'שבוע הבא':t==='past'?'שבועות קודמים':t==='students'?'תלמידים'
               :t==='requests'?`בקשות${pendingCount>0?` (${pendingCount})`:''}`:'⚙ הגדרות'}
           </button>
         ))}
@@ -725,6 +725,7 @@ function TeacherView({ ctx }) {
       <div style={S.body}>
         {tab==='week'     && <TeacherWeekTab ctx={ctx} />}
         {tab==='nextweek' && <TeacherNextWeekTab ctx={ctx} />}
+        {tab==='past'     && <TeacherPastWeeksTab ctx={ctx} />}
         {tab==='students' && <TeacherStudentsTab ctx={ctx} />}
         {tab==='requests' && <TeacherRequestsTab ctx={ctx} />}
         {tab==='settings' && <TeacherSettingsTab ctx={ctx} />}
@@ -736,6 +737,105 @@ function TeacherView({ ctx }) {
       {ctx.approvedInfo && (
         <ApprovedCodeModal info={ctx.approvedInfo} template={ctx.teacher?.welcomeMsg} onClose={ctx.clearApprovedInfo} />
       )}
+    </div>
+  );
+}
+
+// ── Past weeks — read-only record of who had which hour, and when it was booked ──
+// Everything comes from lessons already loaded for the teacher; nothing is
+// fetched or written here. `bookedAt` exists only on bookings made after it was
+// introduced, so older one-off bookings show the lesson without a booking time.
+function fmtStamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  return `${d.getDate()}/${d.getMonth()+1} ${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+
+function TeacherPastWeeksTab({ ctx }) {
+  const { lessons, students, THIS_WK } = ctx;
+  const [ws, setWs] = useState(addDays(THIS_WK, -7));
+  const atLatest = ws >= THIS_WK;
+
+  const nameOf = (sid) => (students.find(s => s.id === sid)?.name) || 'תלמיד שנמחק';
+
+  const rows = useMemo(
+    () => lessons.filter(l => inWk(l.date, ws))
+      .sort((a,b) => a.date!==b.date ? a.date.localeCompare(b.date) : a.time.localeCompare(b.time)),
+    [lessons, ws]
+  );
+
+  const joined = useMemo(
+    () => students.filter(s => s.createdAt && inWk(s.createdAt.slice(0,10), ws)),
+    [students, ws]
+  );
+
+  const happened = rows.filter(l => l.status === 'completed').length;
+  const cancelled = rows.filter(l => ['cancelled_justified','cancelled_unjustified','teacher_cancelled','no_show'].includes(l.status)).length;
+
+  const days = [];
+  rows.forEach(l => {
+    const last = days[days.length - 1];
+    if (last && last.date === l.date) last.items.push(l);
+    else days.push({ date: l.date, items: [l] });
+  });
+
+  function bookingNote(l) {
+    if (l.bookedAt) return `נקבע ${fmtStamp(l.bookedAt)}${l.bookedBy==='student' ? ' · ע״י התלמיד' : l.bookedBy==='teacher' ? ' · ע״י המורה' : ''}`;
+    if (l.autoMarked || l.virtual) return 'שיעור קבוע';
+    return '';
+  }
+
+  const navBtn = (disabled) => ({ ...S.btn('default'), padding:'6px 14px', opacity: disabled ? 0.4 : 1, cursor: disabled ? 'not-allowed' : 'pointer' });
+
+  return (
+    <div>
+      <div style={{ ...S.card, display:'flex', justifyContent:'space-between', alignItems:'center', gap:8 }}>
+        {/* RTL: the right-hand arrow goes back in time */}
+        <button style={navBtn(false)} onClick={() => setWs(addDays(ws, -7))} aria-label="שבוע קודם">→</button>
+        <div style={{ textAlign:'center' }}>
+          <div style={{ fontSize:15, fontWeight:600 }}>שבוע {dd(ws)} – {dd(addDays(ws, 6))}</div>
+          <div style={{ fontSize:12, color:'var(--color-text-secondary)', marginTop:2 }}>
+            {rows.length} שיעורים · {happened} התקיימו · {cancelled} בוטלו / לא הגיעו
+          </div>
+        </div>
+        <button style={navBtn(atLatest)} disabled={atLatest}
+          onClick={() => { if (!atLatest) setWs(addDays(ws, 7)); }} aria-label="שבוע הבא">←</button>
+      </div>
+
+      {joined.length > 0 && (
+        <div style={{ ...S.card }}>
+          <div style={{ fontSize:13, fontWeight:600, marginBottom:6 }}>תלמידים חדשים שנוספו השבוע</div>
+          {joined.map(s => (
+            <div key={s.id} style={{ fontSize:13, display:'flex', justifyContent:'space-between', padding:'3px 0' }}>
+              <span>{s.name}</span>
+              <span style={{ color:'var(--color-text-secondary)' }}>{fmtStamp(s.createdAt)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {days.length === 0 ? (
+        <div style={{ ...S.card, textAlign:'center', fontSize:13, color:'var(--color-text-secondary)' }}>
+          אין שיעורים רשומים בשבוע הזה
+        </div>
+      ) : days.map(day => (
+        <div key={day.date} style={{ marginBottom:10 }}>
+          <div style={{ fontSize:13, fontWeight:500, color:'var(--color-text-secondary)', margin:'10px 0 6px' }}>
+            יום {DAY_HE[parseD(day.date).getDay()]} · {dd(day.date)} <HolBadge date={day.date} />
+          </div>
+          {day.items.map(l => (
+            <div key={l.id} style={{ ...S.card, display:'flex', justifyContent:'space-between', alignItems:'center', gap:8 }}>
+              <div>
+                <div style={{ fontSize:14, fontWeight:500 }}>{l.time} · {nameOf(l.sid)}</div>
+                {bookingNote(l) && <div style={{ fontSize:12, color:'var(--color-text-secondary)', marginTop:2 }}>{bookingNote(l)}</div>}
+                {l.reason && <div style={{ fontSize:12, color:'var(--color-text-secondary)', marginTop:2 }}>{l.reason}</div>}
+              </div>
+              <StatusBadge status={l.status} />
+            </div>
+          ))}
+        </div>
+      ))}
     </div>
   );
 }
@@ -4259,6 +4359,11 @@ function MusicScheduler() {
       await lessonRef(sid, id).set({
         id, teacherId: tid, sid, date, time,
         status: 'scheduled', reason: '', cancelledAt: null,
+        // When the hour was taken and by whom — for the past-weeks view.
+        // Written only on a brand-new record: an existing live lesson may be
+        // amended by a student in four fields only, and a re-booking must not
+        // overwrite the original time anyway.
+        ...(!prev || id !== base ? { bookedAt: new Date().toISOString(), bookedBy: isTeacher ? 'teacher' : 'student' } : {}),
         ...(extra || {}),
       }, { merge: true });
       return true;
