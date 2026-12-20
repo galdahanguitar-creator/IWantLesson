@@ -4500,8 +4500,11 @@ function MusicScheduler() {
 
       // Cancelled or blocked lessons become real documents recording the fact,
       // and give their hour back so the board does not show it as taken.
+      // Every lesson still holding its hour counts — a late move request or a
+      // cancellation request into a blocked hour too. Leaving those standing
+      // let the teacher later approve a lesson into an hour she had blocked.
       const freed = {};
-      lessons.filter(l => inWk(l.date, ws) && l.status === 'scheduled').forEach(l => {
+      lessons.filter(l => inWk(l.date, ws) && HOLDS.includes(l.status)).forEach(l => {
         const di = parseD(l.date).getDay();
         const hit = cancelledIds.includes(l.sid) || blockedSlots.some(b => b.di === di && b.t === l.time);
         if (!hit) return;
