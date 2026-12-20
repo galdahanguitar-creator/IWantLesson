@@ -2678,7 +2678,7 @@ function TeacherRequestsTab({ ctx }) {
             שבוע {dd(THIS_WK)} – {dd(addDays(THIS_WK, 6))}
           </div>
           {unregisteredThis.map(s => {
-            const wa = waLink(s.phone, '');
+            const wa = waLink(s.phone, 'ראיתי שלא נרשמת השבוע, הכל בסדר?');
             return (
               <div key={s.id} style={{ ...S.row, justifyContent:'space-between', padding:'4px 0', borderBottom:'0.5px solid #fecaca' }}>
                 <span style={{ fontSize:13, color:'#7f1d1d', fontWeight:500 }}>{s.name}</span>
