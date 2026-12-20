@@ -2545,7 +2545,7 @@ function ApprovedCodeModal({ info, template, onClose }) {
 // ── Teacher: Cancellation Requests + Pending Registrations ──────────────────
 function TeacherRequestsTab({ ctx }) {
   const { lessons, students, updLesson, resolveMove, pendingStudents, approveStudent, rejectStudent, pubNext, NEXT_WK,
-          branches = [], branchesOn = false } = ctx;
+          pubThis, THIS_WK, branches = [], branchesOn = false } = ctx;
   const [approvingId, setApprovingId] = useState(null);
   const [assignType,  setAssignType]  = useState('flexible');
   const [assignDi,    setAssignDi]    = useState(1);
@@ -2554,22 +2554,31 @@ function TeacherRequestsTab({ ctx }) {
 
   const pendingCancel = lessons.filter(l => l.status==='pending_cancel').sort((a,b) => a.date.localeCompare(b.date));
   const pendingMove   = lessons.filter(l => l.status==='pending_move').sort((a,b) => a.date.localeCompare(b.date));
-  const unregisteredFlex = pubNext ? students.filter(s => {
+  // Who has no lesson in a published week: flexible students who never
+  // booked, and fixed students whose hour was removed or blocked that week.
+  // `counts` says which lesson states mean "this student is booked".
+  const unregisteredIn = (ws, plan, counts) => plan ? students.filter(s => {
     if (s.status === 'deleted') return false;
-    const hasLesson = lessons.some(l => l.sid===s.id && inWk(l.date, NEXT_WK) && isLive(l.status));
+    const hasLesson = lessons.some(l => l.sid===s.id && inWk(l.date, ws) && counts(l.status));
     if (hasLesson) return false;
     if (s.type === 'flexible') return true;
-    // fixed student cancelled or blocked for next week — needs to rebook
+    // fixed student cancelled or blocked for that week — needs to rebook
     if (s.type === 'fixed') {
-      const inCancelled = pubNext.cancelledIds?.includes(s.id);
-      const slotBlocked = s.di != null && s.t && pubNext.blockedSlots?.some(b => b.di === s.di && b.t === s.t);
+      const inCancelled = plan.cancelledIds?.includes(s.id);
+      const slotBlocked = s.di != null && s.t && plan.blockedSlots?.some(b => b.di === s.di && b.t === s.t);
       if (inCancelled || slotBlocked) return true;
     }
     return false;
   }) : [];
+  const unregisteredFlex = unregisteredIn(NEXT_WK, pubNext, isLive);
+  // The week now running. Kept after the Saturday-night rollover so the
+  // teacher can still see who did not book this week and reach them. A lesson
+  // that already took place (or the student missed) still counts as booked.
+  const unregisteredThis = unregisteredIn(THIS_WK, pubThis,
+    st => isLive(st) || st === 'completed' || st === 'no_show');
   const pendingStu    = pendingStudents || [];
 
-  if (pendingCancel.length===0 && pendingMove.length===0 && pendingStu.length===0 && unregisteredFlex.length===0) return (
+  if (pendingCancel.length===0 && pendingMove.length===0 && pendingStu.length===0 && unregisteredFlex.length===0 && unregisteredThis.length===0) return (
     <div style={{ textAlign:'center', padding:'40px 0', color:'var(--color-text-secondary)', fontSize:14 }}>אין בקשות ממתינות</div>
   );
 
@@ -2644,6 +2653,30 @@ function TeacherRequestsTab({ ctx }) {
             </div>
           ))}
         </>
+      )}
+
+      {/* ── Students with no lesson this week ── */}
+      {unregisteredThis.length > 0 && (
+        <div style={{ ...S.card, background:'#fef2f2', border:'1.5px solid #fecaca', marginBottom:10 }}>
+          <div style={{ fontSize:13, fontWeight:600, color:'#991b1b', marginBottom:6 }}>
+            📋 תלמידים שלא נרשמו השבוע ({unregisteredThis.length})
+          </div>
+          <div style={{ fontSize:12, color:'#991b1b', marginBottom:8 }}>
+            שבוע {dd(THIS_WK)} – {dd(addDays(THIS_WK, 6))}
+          </div>
+          {unregisteredThis.map(s => {
+            const wa = waLink(s.phone, '');
+            return (
+              <div key={s.id} style={{ ...S.row, justifyContent:'space-between', padding:'4px 0', borderBottom:'0.5px solid #fecaca' }}>
+                <span style={{ fontSize:13, color:'#7f1d1d', fontWeight:500 }}>{s.name}</span>
+                {s.phone && (wa
+                  ? <a href={wa} target="_blank" rel="noopener noreferrer"
+                       style={{ fontSize:12, color:'#991b1b', textDecoration:'none' }}>💬 {s.phone}</a>
+                  : <span style={{ fontSize:12, color:'#991b1b' }}>📱 {s.phone}</span>)}
+              </div>
+            );
+          })}
+        </div>
       )}
 
       {/* ── Unregistered flexible students ── */}
