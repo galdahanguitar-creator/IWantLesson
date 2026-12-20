@@ -1407,16 +1407,24 @@ function TeacherNextWeekTab({ ctx }) {
 
   function handleAction(action) {
     if (!selected) return;
+    const notHere = b => !(b.di===selected.di&&b.t===selected.time);
+    // Blocking or freeing an hour in a week students can already see must
+    // reach their board at once. It used to wait for "עדכן פרסום": the hour
+    // showed as blocked here while students could still book it.
+    const applyNow = (ids, bs) => { if (wasPublished) pubWeek(NEXT_WK, ids, bs, extraSlots, note); };
     if (action === 'block_slot') {
-      setBlockedSlots(bs => [...bs.filter(b => !(b.di===selected.di&&b.t===selected.time)), { di:selected.di, t:selected.time }]);
-      if (selected.fixedStu) setCancelledIds(ids => ids.includes(selected.fixedStu.id) ? ids : [...ids, selected.fixedStu.id]);
+      const bs  = [...blockedSlots.filter(notHere), { di:selected.di, t:selected.time }];
+      const ids = selected.fixedStu && !cancelledIds.includes(selected.fixedStu.id) ? [...cancelledIds, selected.fixedStu.id] : cancelledIds;
+      setBlockedSlots(bs); setCancelledIds(ids); applyNow(ids, bs);
     } else if (action === 'remove_student') {
       if (selected.fixedStu) setCancelledIds(ids => [...ids, selected.fixedStu.id]);
     } else if (action === 'restore_fixed') {
-      setCancelledIds(ids => ids.filter(id => id !== selected.fixedStu?.id));
-      setBlockedSlots(bs => bs.filter(b => !(b.di===selected.di&&b.t===selected.time)));
+      const bs  = blockedSlots.filter(notHere);
+      const ids = cancelledIds.filter(id => id !== selected.fixedStu?.id);
+      setBlockedSlots(bs); setCancelledIds(ids); applyNow(ids, bs);
     } else if (action === 'unblock_slot') {
-      setBlockedSlots(bs => bs.filter(b => !(b.di===selected.di&&b.t===selected.time)));
+      const bs = blockedSlots.filter(notHere);
+      setBlockedSlots(bs); applyNow(cancelledIds, bs);
     } else if (action === 'remove_flex') {
       if (selected.lesson) updLesson(selected.lesson.id, { status:'teacher_cancelled' });
     } else if (action === 'remove_extra') {
@@ -1463,6 +1471,11 @@ function TeacherNextWeekTab({ ctx }) {
             {wasPublished && <span style={{ ...S.badge('success'), marginRight:8 }}>פורסם ✓</span>}
           </span>
         </div>
+        {wasPublished && (
+          <div style={{ fontSize:11, color:'var(--color-text-secondary)', marginBottom:8, lineHeight:1.5 }}>
+            חסימה או שחרור של שעה מתעדכנים אצל התלמידים מיד.
+          </div>
+        )}
         <div style={S.label}>הערה לתלמידים (אופציונלי)</div>
         <textarea style={{ ...S.input, minHeight:48, resize:'vertical', marginBottom:10 }}
           placeholder="למשל: ביום שלישי אני זמין גם בערב..."
