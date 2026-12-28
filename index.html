@@ -144,6 +144,44 @@ function slotsForWeek(slots, weekStart) {
 // is history and must keep its old shape, or the past would change with it.
 function isLiveSlot(s) { return !s.until; }
 
+// ── Fixed blocks — time that is not a lesson ────────────────────────────────
+// A stretch of the teacher's own week that is not a lesson slot at all, of any
+// length: "בית ספר העומר, Sunday 08:00–14:45". It is private to the teacher:
+// it lives only on the private tenant document, is never copied to a board,
+// and students neither see it nor can book on it. It does not open, close or
+// count any lesson hour.
+//
+// It recurs every week, and any single week can move it, change its hours or
+// cancel it without touching the recurring definition.
+//
+//   teacher.fixedBlocks     [{ id, label, di, s:'HH:MM', e:'HH:MM' }]
+//   teacher.blockOverrides  { [weekStart]: { [id]: { off:true } | { di, s, e } } }
+function toMin(t) { const [h, m] = String(t || '').split(':').map(Number); return h * 60 + (m || 0); }
+function validBlockTimes(s, e) {
+  return /^\d{2}:\d{2}$/.test(s || '') && /^\d{2}:\d{2}$/.test(e || '')
+      && toMin(s) >= 7 * 60 && toMin(e) <= 22 * 60 && toMin(e) > toMin(s);
+}
+function fixedBlocksForWeek(blocks, overrides, weekStart) {
+  const ov = (overrides && overrides[weekStart]) || {};
+  return (Array.isArray(blocks) ? blocks : [])
+    .filter(b => b && b.id && Number.isInteger(b.di) && validBlockTimes(b.s, b.e))
+    .map(b => {
+      const o = ov[b.id] || null;
+      const moved = !!(o && !o.off && Number.isInteger(o.di) && validBlockTimes(o.s, o.e));
+      const di = moved ? o.di : b.di;
+      return { block: b, id: b.id, label: b.label || 'בלוק', di, s: moved ? o.s : b.s, e: moved ? o.e : b.e,
+               date: dateOfDi(weekStart, di), off: !!(o && o.off), changed: moved };
+    });
+}
+// The same, shaped as calendar items. They go first in the list so that a
+// lesson drawn over the same time sits on top of the block, not under it.
+function fixedCalItems(blocks, overrides, weekStart) {
+  return fixedBlocksForWeek(blocks, overrides, weekStart).map(fb => ({
+    id: `fixed_${fb.id}_${weekStart}`, kind: 'fixed', date: fb.date, time: fb.s, end: fb.e, di: fb.di,
+    label: fb.label, off: fb.off, changed: fb.changed, block: fb.block,
+  }));
+}
+
 // ── Holidays ─────────────────────────────────────────────────────────────────
 // Default list only. Each teacher gets her own editable copy in her settings
 // document the first time she signs in, so this never silently expires and two
@@ -400,6 +438,8 @@ function WeekCalendar({ days, items, renderItem, onColumnClick }) {
       const start = h + (m || 0) / 60;
       lo = Math.min(lo, Math.floor(start));
       hi = Math.max(hi, Math.ceil(start));   // the 45 minutes after it fit in the slack below
+      // A fixed block can run for hours; its end has to fit on the grid too.
+      if (it.end) hi = Math.max(hi, Math.ceil((toMin(it.end) - 45) / 60));
     });
     return [Math.max(7, lo), Math.min(22, hi)];
   }, [items]);
@@ -480,7 +520,8 @@ function WeekCalendar({ days, items, renderItem, onColumnClick }) {
                   <div key={`${h}.5`} style={{ position:'absolute', top:((h-MIN_H)*60+30)*PX_MIN, left:0, right:0, borderTop:'0.5px dashed var(--color-border-tertiary)', opacity:0.18, pointerEvents:'none' }} />
                 ))}
                 {items.filter(item => item.date === day.date).map(item =>
-                  renderItem(item, timeToTop(item.time), ITEM_H)
+                  renderItem(item, timeToTop(item.time),
+                    item.end ? Math.max(ITEM_H, (toMin(item.end) - toMin(item.time)) * PX_MIN - 2) : ITEM_H)
                 )}
               </div>
             ))}
@@ -932,10 +973,187 @@ function AssignStudentPicker({ slot, students, lessons, onAssign, onClose, busy,
 // Shows the whole week, not only the hours that already have a lesson: free
 // hours can be filled from here, and an hour can be blocked mid-week when
 // something comes up. Both act on the week students are already looking at.
+// ── Fixed block on the teacher's calendar ────────────────────────────────────
+function renderFixedBlock(item, top, height, onOpen) {
+  const hol = getHoliday(item.date);
+  const off = item.off;
+  const fg = '#5b21b6';
+  return (
+    <div key={item.id} onClick={e => { e.stopPropagation(); onOpen(item); }} style={{
+      position:'absolute', top, left:2, right:2, height,
+      background: off ? 'transparent' : 'repeating-linear-gradient(135deg,#f5f3ff,#f5f3ff 6px,#ede9fe 6px,#ede9fe 12px)',
+      border:`1px ${off ? 'dashed' : 'solid'} #c4b5fd`, borderRadius:5,
+      padding:'3px 5px', cursor:'pointer', overflow:'hidden', opacity: (off || hol) ? 0.55 : 1,
+    }}>
+      <div style={{ fontSize:11, fontWeight:700, color:fg, overflow:'hidden', whiteSpace:'nowrap', textOverflow:'ellipsis',
+                    textDecoration: off ? 'line-through' : 'none' }}>📌 {item.label}</div>
+      <div style={{ fontSize:10, color:fg }}>{item.time}–{item.end}</div>
+      {off && <div style={{ fontSize:9.5, color:fg }}>בוטל השבוע</div>}
+      {!off && item.changed && <div style={{ fontSize:9.5, color:fg }}>שונה השבוע</div>}
+      {!off && hol && <div style={{ fontSize:9.5, color:fg }}>חג</div>}
+    </div>
+  );
+}
+
+// One week's version of a fixed block: move it, change its hours, cancel it,
+// or put it back. The recurring definition is edited in Settings only.
+function FixedBlockModal({ item, ws, onClose, setBlockOverride }) {
+  const b = item.block;
+  const [editing, setEditing] = useState(false);
+  const [di, setDi] = useState(item.di);
+  const [s,  setS]  = useState(item.time);
+  const [e,  setE]  = useState(item.end);
+  const [busy, setBusy] = useState(false);
+
+  async function run(val) {
+    if (busy) return;
+    setBusy(true);
+    const ok = await setBlockOverride(ws, b.id, val);
+    setBusy(false);
+    if (ok) onClose();
+  }
+  function saveEdit() {
+    if (!validBlockTimes(s, e)) { alert('שעות לא תקינות: שעת הסיום צריכה להיות אחרי שעת ההתחלה, בין 07:00 ל-22:00.'); return; }
+    // Back to exactly the regular day and hours — that is not a change at all.
+    if (di === b.di && s === b.s && e === b.e) return run(null);
+    run({ di, s, e });
+  }
+
+  return (
+    <Modal onClose={() => { if (!busy) onClose(); }}>
+      <div style={{ direction:'rtl' }}>
+        <div style={{ fontSize:17, fontWeight:600, marginBottom:6 }}>📌 {item.label}</div>
+        <div style={{ fontSize:14, color:'var(--color-text-secondary)', marginBottom:4 }}>
+          יום {DAY_HE[item.di]} · {dd(item.date)} · {item.time}–{item.end}
+          <HolBadge date={item.date} />
+        </div>
+        <div style={{ fontSize:12.5, color:'var(--color-text-secondary)', marginBottom:12 }}>
+          {item.off ? 'בוטל לשבוע הזה.' : item.changed ? 'השעות שונו לשבוע הזה.' : 'כמו בכל שבוע.'}
+          {' '}בקביעות: יום {DAY_HE[b.di]} {b.s}–{b.e}.
+        </div>
+        <div style={{ background:'var(--color-background-secondary)', borderRadius:8, padding:'8px 12px', fontSize:12, color:'var(--color-text-secondary)', marginBottom:14, lineHeight:1.6 }}>
+          זה בלוק פרטי שלך, לא שיעור. התלמידים לא רואים אותו ולא יכולים לקבוע עליו.
+        </div>
+
+        {editing ? (
+          <>
+            <div style={S.label}>יום (רק השבוע)</div>
+            <select style={{ ...S.input, marginBottom:10 }} value={di} onChange={ev => setDi(Number(ev.target.value))}>
+              {[0,1,2,3,4,5].map(d => <option key={d} value={d}>יום {DAY_HE[d]} · {dd(dateOfDi(ws, d))}</option>)}
+            </select>
+            <div style={{ ...S.row, gap:10, marginBottom:14 }}>
+              <div style={{ flex:1 }}>
+                <div style={S.label}>מ-</div>
+                <input type="time" step="300" style={S.input} value={s} onChange={ev => setS(ev.target.value)} />
+              </div>
+              <div style={{ flex:1 }}>
+                <div style={S.label}>עד</div>
+                <input type="time" step="300" style={S.input} value={e} onChange={ev => setE(ev.target.value)} />
+              </div>
+            </div>
+            <div style={{ ...S.row, justifyContent:'space-between' }}>
+              <button style={S.btn('ghost')} disabled={busy} onClick={() => setEditing(false)}>חזרה</button>
+              <button style={S.btn('primary')} disabled={busy} onClick={saveEdit}>שמור לשבוע הזה</button>
+            </div>
+          </>
+        ) : (
+          <>
+            {!item.off && (
+              <button style={{ ...S.btn('info'), width:'100%', marginBottom:8 }} disabled={busy}
+                onClick={() => setEditing(true)}>
+                ✏️ הזז או שנה שעות — רק השבוע
+              </button>
+            )}
+            {!item.off && (
+              <button style={{ ...S.btn('danger'), width:'100%', marginBottom:8 }} disabled={busy}
+                onClick={() => run({ off:true })}>
+                ✖ בטל רק השבוע
+              </button>
+            )}
+            {(item.off || item.changed) && (
+              <button style={{ ...S.btn('success'), width:'100%', marginBottom:8 }} disabled={busy}
+                onClick={() => run(null)}>
+                ↩️ החזר לשעות הקבועות
+              </button>
+            )}
+            <div style={{ fontSize:11, color:'var(--color-text-secondary)', textAlign:'center', marginTop:4 }}>
+              שינוי קבוע, לכל השבועות: לשונית ⚙ הגדרות ← בלוקים קבועים.
+            </div>
+          </>
+        )}
+        <button style={{ ...S.btn('ghost'), marginTop:12, width:'100%' }} disabled={busy} onClick={onClose}>סגור</button>
+      </div>
+    </Modal>
+  );
+}
+
+// Settings: the recurring definition of each fixed block.
+function FixedBlocksCard({ blocks, save }) {
+  const fromServer = JSON.stringify(blocks || []);
+  const [draft, setDraft] = useState(() => (blocks || []).map(b => ({ ...b })));
+  const [msg, setMsg] = useState('');
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { setDraft(JSON.parse(fromServer)); }, [fromServer]);
+  const dirty = JSON.stringify(draft) !== fromServer;
+
+  const setRow = (id, patch) => setDraft(d => d.map(x => x.id === id ? { ...x, ...patch } : x));
+  function addRow() { setDraft(d => [...d, { id: genCode(6), label:'', di:0, s:'08:00', e:'12:00' }]); }
+  function removeRow(r) {
+    if (!confirm(`למחוק את הבלוק "${r.label || 'ללא שם'}" מכל השבועות?`)) return;
+    setDraft(d => d.filter(x => x.id !== r.id));
+  }
+  async function doSave() {
+    for (const r of draft) {
+      if (!String(r.label || '').trim()) { alert('לכל בלוק צריך שם — למשל "העומר".'); return; }
+      if (!validBlockTimes(r.s, r.e)) { alert(`בבלוק "${r.label}": שעת הסיום צריכה להיות אחרי שעת ההתחלה, בין 07:00 ל-22:00.`); return; }
+    }
+    setBusy(true);
+    const ok = await save(draft.map(r => ({ id:r.id, label:String(r.label).trim(), di:Number(r.di), s:r.s, e:r.e })));
+    setBusy(false);
+    if (ok) { setMsg('הבלוקים נשמרו'); setTimeout(() => setMsg(''), 2500); }
+  }
+
+  return (
+    <div style={{ ...S.card, marginTop:10 }}>
+      <div style={{ fontSize:14, fontWeight:600, marginBottom:6 }}>📌 בלוקים קבועים (לא שיעורים)</div>
+      <div style={{ fontSize:12, color:'var(--color-text-secondary)', marginBottom:12, lineHeight:1.6 }}>
+        זמן קבוע שלך שאינו שיעור — למשל בית ספר מנגן בבוקר. באורך חופשי, מופיע רק בלוח שלך,
+        ותלמידים לא רואים אותו ולא יכולים לקבוע עליו. לשינוי בשבוע מסוים — לחץ על הבלוק בלוח של אותו שבוע.
+      </div>
+
+      {draft.map(r => (
+        <div key={r.id} style={{ border:'1px solid var(--color-border-tertiary)', borderRadius:8, padding:'10px 12px', marginBottom:8 }}>
+          <div style={{ ...S.row, gap:8, marginBottom:8 }}>
+            <input style={{ ...S.input, flex:1, direction:'rtl' }} value={r.label} placeholder="שם — למשל העומר"
+              onChange={ev => setRow(r.id, { label: ev.target.value })} />
+            <button style={{ ...S.btn('danger'), padding:'7px 12px' }} onClick={() => removeRow(r)}>🗑</button>
+          </div>
+          <div style={{ ...S.row, gap:8 }}>
+            <select style={{ ...S.input, flex:1.3 }} value={r.di} onChange={ev => setRow(r.id, { di: Number(ev.target.value) })}>
+              {[0,1,2,3,4,5].map(d => <option key={d} value={d}>יום {DAY_HE[d]}</option>)}
+            </select>
+            <input type="time" step="300" style={{ ...S.input, flex:1 }} value={r.s} onChange={ev => setRow(r.id, { s: ev.target.value })} />
+            <span style={{ fontSize:12, color:'var(--color-text-secondary)' }}>עד</span>
+            <input type="time" step="300" style={{ ...S.input, flex:1 }} value={r.e} onChange={ev => setRow(r.id, { e: ev.target.value })} />
+          </div>
+        </div>
+      ))}
+
+      <div style={{ ...S.row, gap:8, marginTop: draft.length ? 4 : 0 }}>
+        <button style={{ ...S.btn('success'), flex:1 }} onClick={addRow}>＋ הוסף בלוק</button>
+        <button style={{ ...S.btn('primary'), flex:1, opacity: dirty ? 1 : 0.5 }} disabled={!dirty || busy} onClick={doSave}>שמור</button>
+      </div>
+      {msg && <div style={{ ...S.badge('success'), marginTop:10, display:'block', textAlign:'center' }}>{msg}</div>}
+    </div>
+  );
+}
+
 function TeacherWeekTab({ ctx }) {
   const { lessons, students, TODAY, THIS_WK, pubThis, baseSlots, addLesson, updLesson, setWeekBlock, setWeekExtra,
-          branches = [], branchesOn = false, setSlotBranch } = ctx;
+          branches = [], branchesOn = false, setSlotBranch,
+          fixedBlocks = [], blockOverrides = {}, setBlockOverride } = ctx;
   const [selected, setSelected] = useState(null);   // a calendar item
+  const [openBlock, setOpenBlock] = useState(null); // a fixed block item
   const [assigning, setAssigning] = useState(null); // {date,time,di}
   const [busy, setBusy] = useState(false);
   const [addingExtra, setAddingExtra] = useState(false);
@@ -1041,8 +1259,9 @@ function TeacherWeekTab({ ctx }) {
     weekLessons.filter(l => !isLive(l.status) && isValidTime(l.time))
       .forEach(l => put({ id:l.id, kind:'lesson', date:l.date, time:l.time, di:parseD(l.date).getDay(), lesson:l }));
 
-    return [...byKey.values()];
-  }, [weekLessons, openSlots, pubThis, THIS_WK, students, extraKeys, weekSlots]);
+    // Fixed blocks first, so a lesson at the same time is drawn on top of them.
+    return [...fixedCalItems(fixedBlocks, blockOverrides, THIS_WK), ...byKey.values()];
+  }, [weekLessons, openSlots, pubThis, THIS_WK, students, extraKeys, weekSlots, fixedBlocks, blockOverrides]);
 
   // Sunday–Thursday always, plus any other day the week actually uses.
   const teachingDays = useMemo(() => {
@@ -1056,6 +1275,7 @@ function TeacherWeekTab({ ctx }) {
   // scattered across every hour they passed through, reading like three
   // bookings instead of one. Who freed the hour is in the detail sheet.
   function renderItem(item, top, height) {
+    if (item.kind === 'fixed') return renderFixedBlock(item, top, height, setOpenBlock);
     let bg, fg, border, label, faded = false, strong = true;
     if (item.kind === 'blocked') {
       bg='#fef2f2'; fg='#b91c1c'; border='#fca5a5'; label='🚫 חסום'; strong = false;
@@ -1110,7 +1330,8 @@ function TeacherWeekTab({ ctx }) {
     <div>
       <div style={{ ...S.row, justifyContent:'space-between', marginBottom:10, flexWrap:'wrap', gap:8 }}>
         <div style={{ ...S.row, gap:12, flexWrap:'wrap' }}>
-          {[['#dbeafe','#93c5fd','שיעור'],['#f5fdfb','#b7e4db','פנוי'],['#fffbeb','#fde68a','חריגה'],['#fef2f2','#fca5a5','חסום']].map(([bg,bd,l]) => (
+          {[['#dbeafe','#93c5fd','שיעור'],['#f5fdfb','#b7e4db','פנוי'],['#fffbeb','#fde68a','חריגה'],['#fef2f2','#fca5a5','חסום'],
+            ...(fixedBlocks.length ? [['#ede9fe','#c4b5fd','בלוק קבוע']] : [])].map(([bg,bd,l]) => (
             <div key={l} style={{ ...S.row, gap:4 }}>
               <div style={{ width:10, height:10, borderRadius:2, background:bg, border:`1px solid ${bd}` }} />
               <span style={{ fontSize:11, color:'var(--color-text-secondary)' }}>{l}</span>
@@ -1128,6 +1349,10 @@ function TeacherWeekTab({ ctx }) {
 
       <WeekCalendar days={teachingDays} items={items} renderItem={renderItem}
         onColumnClick={(di, date, timeStr) => { setExDi(di); setExT(timeStr); setAddingExtra(true); }} />
+
+      {openBlock && (
+        <FixedBlockModal item={openBlock} ws={THIS_WK} setBlockOverride={setBlockOverride} onClose={() => setOpenBlock(null)} />
+      )}
 
       {selected && (
         <Modal onClose={() => setSelected(null)}>
@@ -1274,7 +1499,10 @@ function TeacherWeekTab({ ctx }) {
 // Tap empty area → pre-filled extra slot modal.
 // Block/remove options for ALL slot types including empty slots.
 function TeacherNextWeekTab({ ctx }) {
-  const { students, lessons, NEXT_WK, pubNext, updLesson, addLesson, pubWeek, baseSlots, addBaseSlot, removeBaseSlot, moveBaseSlot, clearPublishedWeek, fixOrphanedSlot, branches = [], branchesOn = false } = ctx;
+  const { students, lessons, NEXT_WK, pubNext, updLesson, addLesson, pubWeek, baseSlots, addBaseSlot, removeBaseSlot, moveBaseSlot, clearPublishedWeek, fixOrphanedSlot, branches = [], branchesOn = false,
+          fixedBlocks = [], blockOverrides = {}, setBlockOverride } = ctx;
+  const [openBlock, setOpenBlock] = useState(null); // a fixed block item
+  const fixedItems = useMemo(() => fixedCalItems(fixedBlocks, blockOverrides, NEXT_WK), [fixedBlocks, blockOverrides, NEXT_WK]);
   const [cancelledIds, setCancelledIds] = useState(pubNext?.cancelledIds || []);
   const [blockedSlots, setBlockedSlots] = useState(pubNext?.blockedSlots || []);
   const [extraSlots, setExtraSlots]     = useState(pubNext?.extraSlots   || []);
@@ -1295,13 +1523,13 @@ function TeacherNextWeekTab({ ctx }) {
 
   // Always show Sunday(0) → Thursday(4), plus any extra-slot days
   const teachingDays = useMemo(() => {
-    const diSet = new Set([0, 1, 2, 3, 4, ...extraSlots.map(s => s.di)]);
+    const diSet = new Set([0, 1, 2, 3, 4, ...extraSlots.map(s => s.di), ...fixedItems.map(f => f.di)]);
     return [...diSet].sort().map(di => {
       let d = parseD(NEXT_WK);
       while (d.getDay() !== di) d.setDate(d.getDate() + 1);
       return { date: fmtD(d), di };
     });
-  }, [NEXT_WK, extraSlots]);
+  }, [NEXT_WK, extraSlots, fixedItems]);
 
   // Hours in the recurring schedule that do not reach the week on screen for
   // any reason other than having been deliberately ended.
@@ -1313,7 +1541,8 @@ function TeacherNextWeekTab({ ctx }) {
 
   // Build calendar items: base slots + extra slots
   const calItems = useMemo(() => {
-    const items = [];
+    // Fixed blocks first, so a lesson at the same time is drawn on top of them.
+    const items = [...fixedItems];
     const used = new Set();
 
     slotsForWeek(baseSlots, NEXT_WK).forEach(slot => {
@@ -1364,9 +1593,10 @@ function TeacherNextWeekTab({ ctx }) {
     });
 
     return items;
-  }, [NEXT_WK, lessons, students, cancelledIds, blockedSlots, extraSlots, baseSlots]);
+  }, [NEXT_WK, lessons, students, cancelledIds, blockedSlots, extraSlots, baseSlots, fixedItems]);
 
   function renderItem(item, top, height) {
+    if (item.kind === 'fixed') return renderFixedBlock(item, top, height, setOpenBlock);
     const showBlocked    = item.isBlocked;
     const showFixed      = item.fixedStu && !item.isCancelled && !item.isBlocked && !item.flexStu;
     const showFlex       = !!item.flexStu && !item.isBlocked;
@@ -1568,6 +1798,10 @@ function TeacherNextWeekTab({ ctx }) {
       )}
 
       <WeekCalendar days={teachingDays} items={calItems} renderItem={renderItem} onColumnClick={handleColumnClick} />
+
+      {openBlock && (
+        <FixedBlockModal item={openBlock} ws={NEXT_WK} setBlockOverride={setBlockOverride} onClose={() => setOpenBlock(null)} />
+      )}
 
 
 
@@ -2866,6 +3100,9 @@ function TeacherSettingsTab({ ctx }) {
         <button style={{ ...S.btn('primary'), width:'100%' }} onClick={saveProfile}>שמור</button>
         {saved && <div style={{ ...S.badge('success'), marginTop:10, display:'block', textAlign:'center' }}>{saved}</div>}
       </div>
+
+      {/* ── fixed blocks (not lessons) ── */}
+      <FixedBlocksCard blocks={ctx.fixedBlocks} save={ctx.saveFixedBlocks} />
 
       {/* ── branches ── */}
       {/* Defining and enforcing are separate on purpose: the moment enforcement
@@ -4957,6 +5194,42 @@ function MusicScheduler() {
     return teacherRef().set(patch, { merge:true }).catch(e => console.error('updateTeacher', e));
   }
 
+  // ── fixed blocks (time that is not a lesson) ──────────────────────────────
+  // Both live on the private teacher document only. Nothing here touches a
+  // board, a claim or a lesson, so students are never affected.
+  async function saveFixedBlocks(list) {
+    try {
+      await teacherRef().set({ fixedBlocks: list }, { merge:true });
+      return true;
+    } catch (e) {
+      console.error('saveFixedBlocks', e);
+      alert('שמירת הבלוקים נכשלה. בדוק את החיבור ונסה שוב.');
+      return false;
+    }
+  }
+  // value: { off:true } to cancel that week, { di, s, e } to move or re-time
+  // it, null to put it back to the regular day and hours. The whole map is
+  // rewritten (update, not merge) so a removed entry really goes, and weeks
+  // older than last week are dropped on the way.
+  async function setBlockOverride(ws, id, value) {
+    try {
+      const keepFrom = addDays(THIS_WK, -7);
+      const next = {};
+      Object.entries(teacher?.blockOverrides || {}).forEach(([w, m]) => {
+        if (w >= keepFrom && m && typeof m === 'object') next[w] = { ...m };
+      });
+      const wk = { ...(next[ws] || {}) };
+      if (value) wk[id] = value; else delete wk[id];
+      if (Object.keys(wk).length) next[ws] = wk; else delete next[ws];
+      await teacherRef().update({ blockOverrides: next });
+      return true;
+    } catch (e) {
+      console.error('setBlockOverride', e);
+      alert('העדכון נכשל. בדוק את החיבור ונסה שוב.');
+      return false;
+    }
+  }
+
   // Editing a student is not just a document write: their name and phone are
   // copied into every published board and into the taken-hours map, so those
   // copies have to be rewritten or the old name lingers on other students'
@@ -5113,6 +5386,8 @@ function MusicScheduler() {
     assignSecondSlot, removeSecondSlot, changeToFixed, changeToFlexible, fixOrphanedSlot,
     addStudent, setShareContact, updateStudent, updateTeacher,
     branches: teacher?.branches || [], branchesOn: !!teacher?.branchesOn,
+    fixedBlocks: teacher?.fixedBlocks || [], blockOverrides: teacher?.blockOverrides || {},
+    saveFixedBlocks, setBlockOverride,
     setBranches, setBranchesOn, setSlotBranch, setDayBranch, showCode: (name, code, phone) => setApprovedInfo({ name, code, phone }),
     teacher, me, logout,
   };
