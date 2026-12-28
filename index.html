@@ -1155,15 +1155,19 @@ function TeacherWeekTab({ ctx }) {
   const [selected, setSelected] = useState(null);   // a calendar item
   const [openBlock, setOpenBlock] = useState(null); // a fixed block item
   const [publishing, setPublishing] = useState(false);
-  // Whether students can book this week. Read from the server, not from the
-  // plan: blocking or adding an hour in a week that was never published also
-  // writes a plan, so "has a plan" does not mean "was published".
+  // Whether students can book this week. Blocking or adding an hour in a week
+  // that was never published also writes a plan, and a teacher assigning a
+  // student creates a claims map, so neither means "was published" — only the
+  // `publishedAt` stamp pubWeek puts on the plan does (see weekIsOpen).
+  // true = published · false = not published · 'legacy' = a week from before the
+  // stamp existed that may have been published · null = unknown (loading, or
+  // the read failed; a failed read must never count as published).
   const [isOpen, setIsOpen] = useState(null);
   useEffect(() => {
     let live = true;
-    Promise.resolve(weekIsOpen ? weekIsOpen(THIS_WK) : !!pubThis)
-      .then(v => { if (live) setIsOpen(!!v); })
-      .catch(() => { if (live) setIsOpen(!!pubThis); });
+    Promise.resolve(weekIsOpen ? weekIsOpen(THIS_WK) : (pubThis?.publishedAt ? true : null))
+      .then(v => { if (live) setIsOpen(v); })
+      .catch(() => { if (live) setIsOpen(null); });
     return () => { live = false; };
   }, [THIS_WK, pubThis]);
 
@@ -1173,11 +1177,14 @@ function TeacherWeekTab({ ctx }) {
   // (blocks and extra hours added this week included).
   async function publishThisWeek() {
     if (publishing) return;
-    if (!confirm('לפרסם את השבוע הנוכחי לתלמידים? הם יראו את הלוח ויוכלו לקבוע בשעות הפנויות שעוד לא עברו.')) return;
+    if (!confirm(isOpen === true
+      ? 'לפרסם שוב את השבוע הנוכחי לתלמידים? הלוח יתעדכן לפי המצב הנוכחי, והשיבוצים יישארו כמו שהם.'
+      : 'לפרסם את השבוע הנוכחי לתלמידים? הם יראו את הלוח ויוכלו לקבוע בשעות הפנויות שעוד לא עברו.')) return;
     setPublishing(true);
-    await pubWeek(THIS_WK, pubThis?.cancelledIds || [], pubThis?.blockedSlots || [], pubThis?.extraSlots || [], pubThis?.note || '');
+    const ok = await pubWeek(THIS_WK, pubThis?.cancelledIds || [], pubThis?.blockedSlots || [], pubThis?.extraSlots || [], pubThis?.note || '');
     setPublishing(false);
-    try { setIsOpen(weekIsOpen ? !!(await weekIsOpen(THIS_WK)) : true); } catch (e) { setIsOpen(true); }
+    // The teacher document snapshot with the new stamp may not be back yet.
+    if (ok) setIsOpen(true);
   }
   const [assigning, setAssigning] = useState(null); // {date,time,di}
   const [busy, setBusy] = useState(false);
@@ -1353,16 +1360,29 @@ function TeacherWeekTab({ ctx }) {
 
   return (
     <div>
-      {isOpen === false && (
+      {(isOpen === false || isOpen === 'legacy') && (
         <div style={{ ...S.card, background:'#fffbeb', border:'1.5px solid #fde68a', marginBottom:10, direction:'rtl' }}>
-          <div style={{ fontSize:13.5, fontWeight:600, color:'#92400e', marginBottom:4 }}>השבוע הזה עוד לא פורסם לתלמידים</div>
+          <div style={{ fontSize:13.5, fontWeight:600, color:'#92400e', marginBottom:4 }}>
+            {isOpen === 'legacy' ? 'לא מצאתי סימון שהשבוע הזה פורסם לתלמידים' : 'השבוע הזה עוד לא פורסם לתלמידים'}
+          </div>
           <div style={{ fontSize:12, color:'#92400e', marginBottom:10, lineHeight:1.6 }}>
-            עד שתפרסם, התלמידים לא רואים את הלוח של השבוע ולא יכולים לקבוע בו.
+            {isOpen === 'legacy'
+              ? 'אם כבר פרסמת אותו, אפשר ללחוץ בכל זאת: הלוח יפורסם שוב והשיבוצים יישארו כמו שהם.'
+              : 'עד שתפרסם, התלמידים לא רואים את הלוח של השבוע ולא יכולים לקבוע בו.'}
           </div>
           <button style={{ ...S.btn('primary'), width:'100%' }} disabled={publishing} onClick={publishThisWeek}>
             {publishing ? 'מפרסם…' : '📢 פרסם את השבוע הזה לתלמידים'}
           </button>
         </div>
+      )}
+      {/* Always there once the week is out: republishing rewrites the board
+          from the plan as it stands and leaves every booking in place, so a
+          teacher who suspects students cannot see the week can simply push it
+          again rather than wait for us to find out why. */}
+      {isOpen === true && (
+        <button style={{ ...S.btn('default'), width:'100%', marginBottom:10 }} disabled={publishing} onClick={publishThisWeek}>
+          {publishing ? 'מפרסם…' : '📢 פרסם לתלמידים'}
+        </button>
       )}
       <div style={{ ...S.row, justifyContent:'space-between', marginBottom:10, flexWrap:'wrap', gap:8 }}>
         <div style={{ ...S.row, gap:12, flexWrap:'wrap' }}>
@@ -4767,8 +4787,11 @@ function MusicScheduler() {
 
       // The teacher's own planning state stays on her private document.
       // `cancelledIds` holds student codes, so it must never reach the board.
+      // `publishedAt` is the one mark that this week was really published —
+      // a plan alone can come from blocking an hour, a claims map alone from
+      // the teacher assigning a student. It stays on the private document.
       batch.set(teacherRef(), {
-        weekPlans: { [ws]: { weekStart:ws, cancelledIds, blockedSlots, extraSlots, note: note || '' } },
+        weekPlans: { [ws]: { weekStart:ws, cancelledIds, blockedSlots, extraSlots, note: note || '', publishedAt: new Date().toISOString() } },
       }, { merge:true });
 
       // Cancelled or blocked lessons become real documents recording the fact,
@@ -4807,16 +4830,25 @@ function MusicScheduler() {
       batch.set(claimsRef(teacher?.boardKey, ws), { teacherId: teacherUid, weekStart: ws, slots: freed }, { merge:true });
 
       await batch.commit();
-    } catch (e) { console.error('pubWeek', e); alert('הפרסום נכשל. בדוק את החיבור ונסה שוב.'); }
+      return true;
+    } catch (e) { console.error('pubWeek', e); alert('הפרסום נכשל. בדוק את החיבור ונסה שוב.'); return false; }
   }
 
-  // A week is open to students once publishing has created its claims map —
-  // only pubWeek creates it. A board alone is not enough: republishing after a
-  // block or an extra hour can write a board for a week that was never opened.
+  // A week is open to students once pubWeek has stamped `publishedAt` on its
+  // plan. Neither a plan, a board nor a claims map proves it by itself: blocking
+  // an hour writes a plan, a teacher booking writes a claims map, and editing a
+  // student used to write claims maps for weeks ahead.
+  // Weeks published before the stamp existed have none. For those weeks only
+  // (up to LEGACY_LAST_WEEK) a claims map with a weekStart answers 'legacy':
+  // maybe published, maybe a teacher booking. A map with no weekStart was only
+  // ever written by a student edit, never by a publish.
+  const LEGACY_LAST_WEEK = '2027-01-03';
   async function weekIsOpen(ws) {
-    if (!teacher?.boardKey) return false;
+    if (teacher?.weekPlans?.[ws]?.publishedAt) return true;
+    if (ws > LEGACY_LAST_WEEK || !teacher?.boardKey) return false;
     const d = await claimsRef(teacher.boardKey, ws).get();
-    return d.exists;
+    if (!d.exists) return false;
+    return (d.data() || {}).weekStart ? 'legacy' : false;
   }
 
   async function clearPublishedWeek(ws) {
@@ -5063,6 +5095,19 @@ function MusicScheduler() {
   async function republishBoard(ws, planOverride) {
     const plan = planOverride || teacher?.weekPlans?.[ws];
     if (!plan || !teacher?.boardKey) return;
+    // A plan exists as soon as an hour is blocked or added, published or not.
+    // Writing a board for such a week showed students a week they could not
+    // book ("השבוע הזה עדיין לא פורסם"). Only a week that was opened is touched.
+    // A week from before the publish stamp ('legacy') counts only if a board is
+    // already out — rewriting it then refreshes what students already see.
+    if (!plan.publishedAt) {
+      let open = false;
+      try {
+        open = await weekIsOpen(ws);
+        if (open === 'legacy') open = (await boardRef(teacher.boardKey, ws).get()).exists;
+      } catch (e) { open = false; }
+      if (!open) return;
+    }
     await boardRef(teacher.boardKey, ws).set({
       teacherId: teacherUid, weekStart: ws, note: plan.note || '',
       studioName: teacher?.studioName || '',
@@ -5227,11 +5272,14 @@ function MusicScheduler() {
     const byWeek = {};
     held.forEach(l => {
       const ws = wkStart(l.date);
-      (byWeek[ws] = byWeek[ws] || {})[claimKey(parseD(l.date).getDay(), l.time)] =
+      (byWeek[ws] = byWeek[ws] || {})[`slots.${claimKey(parseD(l.date).getDay(), l.time)}`] =
         { name, phone, released: false };
     });
-    await Promise.all(Object.entries(byWeek).map(([ws, slots]) =>
-      claimsRef(teacher?.boardKey, ws).set({ slots }, { merge:true }).catch(() => {})));
+    // update(), not set(merge): editing a student must only refresh a map that
+    // is already there. set() created one for every week the student has a
+    // lesson in, this week and two ahead included.
+    await Promise.all(Object.entries(byWeek).map(([ws, patch]) =>
+      claimsRef(teacher?.boardKey, ws).update(patch).catch(() => {})));
   }
 
   // Studio name, teacher name, and her own holiday list.
